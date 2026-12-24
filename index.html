@@ -1,256 +1,190 @@
-name: Build APK
-on: [push, workflow_dispatch]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '17' }
-      - uses: gradle/actions/setup-gradle@v4
-        with: { gradle-version: '8.9' }
-      - name: Create Android project
-        run: |
-          mkdir -p w/app/src/main/java/com/habits/app w/app/src/main/assets
-          cp index.html w/app/src/main/assets/
-          cat > w/settings.gradle <<'X'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
-          include ':app'
-          X
-          cat > w/app/build.gradle <<'X'
-          plugins { id 'com.android.application' version '8.7.3' }
-          android {
-            namespace 'com.habits.app'
-            compileSdk 35
-            defaultConfig { applicationId 'com.habits.app'; minSdk 29; targetSdk 33; versionCode 2; versionName '2.0' }
-          }
-          X
-          cat > w/app/src/main/AndroidManifest.xml <<'X'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.INTERNET"/>
-            <uses-permission android:name="android.permission.VIBRATE"/>
-            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
-              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
-              <uses-permission android:name="android.permission.WAKE_LOCK"/>
-            <application android:label="الانضباط" android:theme="@android:style/Theme.Material.NoActionBar">
-              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop" android:showWhenLocked="true" android:turnScreenOn="true" android:configChanges="orientation|screenSize|keyboardHidden">
-                <intent-filter>
-                  <action android:name="android.intent.action.MAIN"/>
-                  <category android:name="android.intent.category.LAUNCHER"/>
-                </intent-filter>
-              </activity>
-              <service android:name=".Ring" android:exported="false"/>
-              <receiver android:name=".Alarms" android:exported="true">
-                <intent-filter>
-                  <action android:name="android.intent.action.BOOT_COMPLETED"/>
-                  <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
-                </intent-filter>
-              </receiver>
-            </application>
-          </manifest>
-          X
-          cat > w/app/src/main/java/com/habits/app/MainActivity.java <<'X'
-          package com.habits.app;
-          import android.app.Activity;
-          import android.content.ContentValues;
-          import android.content.Intent;
-          import android.net.Uri;
-          import android.os.Bundle;
-          import android.provider.MediaStore;
-          import android.webkit.*;
-
-          public class MainActivity extends Activity {
-            private ValueCallback<Uri[]> callback;
-            private Uri photo;
-            private WebView web;
-            private boolean ready;
-
-            public class Bridge {
-              @JavascriptInterface public void sync(String json) {
-                getSharedPreferences("a", 0).edit().putString("tasks", json)
-                  .putString("day", java.time.LocalDate.now().toString()).apply();
-                Alarms.schedule(MainActivity.this);
-              }
-              @JavascriptInterface public void stop() {
-                getSharedPreferences("a", 0).edit().remove("ringing").apply();
-                stopService(new Intent(MainActivity.this, Ring.class));
-              }
-            }
-
-            private void showRinging() {
-              String id = getSharedPreferences("a", 0).getString("ringing", null);
-              if (!ready || id == null) return;
-              web.evaluateJavascript("(()=>{if(day!==today())clearDay();const t=tasks.find(x=>String(x.id)==='"
-                + id.replace("'", "") + "');if(t&&!active){t.done=false;t.triggeredToday=true;save();ring(t)}})()", null);
-            }
-
-            @Override protected void onResume() { super.onResume(); showRinging(); }
-            @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); showRinging(); }
-
-            @Override protected void onCreate(Bundle state) {
-              super.onCreate(state);
-              if (android.os.Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
-              web = new WebView(this);
-              web.getSettings().setJavaScriptEnabled(true);
-              web.getSettings().setDomStorageEnabled(true);
-              web.getSettings().setMediaPlaybackRequiresUserGesture(false);
-              web.setWebChromeClient(new WebChromeClient() {
-                @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
-                  if (callback != null) callback.onReceiveValue(null);
-                  callback = cb;
-                  photo = null;
-                  Intent intent = p.createIntent();
-                  if (p.isCaptureEnabled()) {
-                    if (String.join(",", p.getAcceptTypes()).contains("video")) {
-                      intent = new Intent(MediaStore.ACTION_VIDEO_CAPTURE);
-                    } else {
-                      photo = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, new ContentValues());
-                      intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, photo);
-                    }
-                  }
-                  try { startActivityForResult(intent, 1); }
-                  catch (Exception e) { callback = null; return false; }
-                  return true;
-                }
-              });
-              web.addJavascriptInterface(new Bridge(), "Android");
-              web.setWebViewClient(new WebViewClient() {
-                @Override public void onPageFinished(WebView v, String url) {
-                  v.evaluateJavascript("if(!window.__h){window.__h=1;const s=save,f=finish,p=()=>Android.sync(JSON.stringify(tasks));"
-                    + "save=function(){s();p()};finish=function(i){f(i);Android.stop()};p();}", null);
-                  ready = true;
-                  showRinging();
-                }
-              });
-              setContentView(web);
-              web.loadUrl("file:///android_asset/index.html");
-            }
-
-            @Override protected void onActivityResult(int request, int result, Intent data) {
-              if (callback == null) return;
-              Uri[] out = null;
-              if (result == RESULT_OK) {
-                if (photo != null) out = new Uri[]{photo};
-                else out = WebChromeClient.FileChooserParams.parseResult(result, data);
-              } else if (photo != null) {
-                getContentResolver().delete(photo, null, null);
-              }
-              callback.onReceiveValue(out);
-              callback = null;
-            }
-          }
-          X
-          cat > w/app/src/main/java/com/habits/app/Alarms.java <<'X'
-          package com.habits.app;
-          import android.app.*;
-          import android.content.*;
-          import java.time.*;
-          import org.json.*;
-
-          public class Alarms extends BroadcastReceiver {
-            @Override public void onReceive(Context c, Intent i) {
-              String id = i.getStringExtra("id");
-              if (id != null) {
-                c.startForegroundService(new Intent(c, Ring.class).putExtra("id", id).putExtra("name", i.getStringExtra("name")));
-              }
-              schedule(c);
-            }
-
-            static void schedule(Context c) {
-              SharedPreferences p = c.getSharedPreferences("a", 0);
-              AlarmManager am = c.getSystemService(AlarmManager.class);
-              for (String old : p.getString("ids", "").split(",")) {
-                if (!old.isEmpty()) am.cancel(pending(c, old, ""));
-              }
-              StringBuilder ids = new StringBuilder();
-              try {
-                JSONArray all = new JSONArray(p.getString("tasks", "[]"));
-                LocalDateTime now = LocalDateTime.now();
-                boolean sameDay = LocalDate.now().toString().equals(p.getString("day", ""));
-                for (int n = 0; n < all.length(); n++) {
-                  JSONObject t = all.getJSONObject(n);
-                  if ("quiet".equals(t.optString("mode"))) continue;
-                  LocalTime at = LocalTime.parse(t.getString("time"));
-                  for (int q = 0; q < all.length(); q++) {
-                    JSONObject b = all.getJSONObject(q);
-                    if (!"quiet".equals(b.optString("mode"))) continue;
-                    LocalTime from = LocalTime.parse(b.getString("time")), to = LocalTime.parse(b.getString("end"));
-                    boolean inside = from.isBefore(to) ? !at.isBefore(from) && at.isBefore(to) : !at.isBefore(from) || at.isBefore(to);
-                    if (inside) at = to;
-                  }
-                  LocalDateTime next = LocalDate.now().atTime(at);
-                  if (!next.isAfter(now) || (sameDay && t.optBoolean("done"))) next = next.plusDays(1);
-                  String id = t.getString("id");
-                  long ms = next.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
-                  PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-                  am.setAlarmClock(new AlarmManager.AlarmClockInfo(ms, open), pending(c, id, t.getString("name")));
-                  ids.append(id).append(',');
-                }
-              } catch (Exception e) {
-                android.util.Log.e("habits", "schedule", e);
-              }
-              p.edit().putString("ids", ids.toString()).apply();
-            }
-
-            static PendingIntent pending(Context c, String id, String name) {
-              Intent i = new Intent(c, Alarms.class).setAction("ring." + id).putExtra("id", id).putExtra("name", name);
-              return PendingIntent.getBroadcast(c, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            }
-          }
-          X
-          cat > w/app/src/main/java/com/habits/app/Ring.java <<'X'
-          package com.habits.app;
-          import android.app.*;
-          import android.content.Intent;
-          import android.media.*;
-          import android.os.*;
-
-          public class Ring extends Service {
-            private MediaPlayer player;
-
-            @Override public int onStartCommand(Intent i, int flags, int startId) {
-              getSharedPreferences("a", 0).edit().putString("ringing", i.getStringExtra("id")).apply();
-              NotificationManager nm = getSystemService(NotificationManager.class);
-              nm.createNotificationChannel(new NotificationChannel("alarm", "Alarm", NotificationManager.IMPORTANCE_HIGH));
-              PendingIntent open = PendingIntent.getActivity(this, 1, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-              startForeground(1, new Notification.Builder(this, "alarm")
-                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                .setContentTitle("حان وقت: " + i.getStringExtra("name"))
-                .setContentText("صوّر نفسك لإيقاف المنبه")
-                .setCategory(Notification.CATEGORY_ALARM)
-                .setContentIntent(open).setFullScreenIntent(open, true).setOngoing(true).build());
-              release();
-              try {
-                player = new MediaPlayer();
-                player.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build());
-                player.setDataSource(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM));
-                player.setLooping(true);
-                player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK);
-                player.prepare();
-                player.start();
-              } catch (Exception e) {
-                android.util.Log.e("habits", "sound", e);
-              }
-              getSystemService(Vibrator.class).vibrate(VibrationEffect.createWaveform(new long[]{0, 600, 600}, 0));
-              return START_REDELIVER_INTENT;
-            }
-
-            private void release() {
-              if (player != null) { player.release(); player = null; }
-            }
-
-            @Override public void onDestroy() {
-              release();
-              getSystemService(Vibrator.class).cancel();
-            }
-
-            @Override public IBinder onBind(Intent i) { return null; }
-          }
-          X
-      - run: gradle -p w assembleDebug
-      - uses: actions/upload-artifact@v4
-        with: { name: habits-alarm-apk, path: w/app/build/outputs/apk/debug/app-debug.apk }
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>نظام الانضباط الصارم</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#0f172a">
+<style>
+:root{--primary:#e11d48;--dark:#0f172a;--card:#1e293b;--text:#f8fafc;--ok:#10b981;--warn:#f59e0b;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box;font-family:system-ui,sans-serif}
+body{background:var(--dark);color:var(--text);margin:0 auto;padding:16px;max-width:600px}
+header{text-align:center;border-bottom:1px solid #334155;padding-bottom:12px}
+h2{margin:0}
+.box{background:var(--card);border:1px solid #334155;border-radius:14px;padding:15px;margin:15px 0;display:flex;gap:10px}
+.score{justify-content:space-between;align-items:center}
+#streak{font-size:2rem;font-weight:bold;color:var(--warn)}
+textarea{padding:11px;border-radius:10px;border:1px solid #475569;background:var(--dark);color:var(--text);font-size:1rem}
+#score{font-size:2rem;font-weight:bold;color:var(--ok)}
+.form{flex-direction:column}
+input,select,button{padding:11px;border-radius:10px;border:1px solid #475569;background:var(--dark);color:var(--text);font-size:1rem}
+button{cursor:pointer}
+.main{background:var(--primary);border:0;font-weight:bold}
+.task{background:var(--card);border-radius:12px;padding:14px;margin-bottom:12px;border-right:5px solid var(--primary);display:flex;justify-content:space-between;gap:10px}
+.task.done{border-right-color:var(--ok)}
+.task h4{margin:0 0 5px;overflow-wrap:anywhere}
+.task small{color:#94a3b8}
+.task img{display:block;width:55px;height:55px;object-fit:cover;border-radius:8px;margin-top:8px}
+.acts{display:flex;flex-direction:column;gap:6px}
+.acts button{font-size:.8rem;padding:7px 10px}
+.note{text-align:center;font-size:.8rem;color:#94a3b8}
+#alarm{display:none;position:fixed;inset:0;background:#7f1d1d;z-index:20;flex-direction:column;align-items:center;justify-content:center;padding:20px;text-align:center;overflow:auto}
+video{width:100%;max-width:340px;height:260px;object-fit:cover;border-radius:16px;background:#000;margin:12px 0}
+#prove{background:var(--ok);border:0;font-weight:bold;border-radius:50px;padding:15px 26px}
+</style>
+</head>
+<body>
+<header><h2>🛡️ نظام الانضباط الصارم</h2><small class="note">مهامك محفوظة على هذا الجهاز</small></header>
+<button id="install" class="main" style="width:100%;margin-top:12px">⬇️ تثبيت التطبيق</button>
+<div class="box score"><div>نسبة التزامك اليوم<div id="score">0%</div></div><div>أيام متتالية 🔥<div id="streak">0</div></div></div>
+<div class="box form">
+<b>صف نظام حياتك</b>
+<textarea id="plan" rows="4" placeholder="مثال:&#10;05:30 صلاة الفجر&#10;07:00 رياضة"></textarea>
+<div style="display:flex;gap:8px">
+<button type="button" style="flex:1" onclick="document.getElementById('cam').click()">📷 التقاط صورة</button>
+<button type="button" style="flex:1" onclick="document.getElementById('pic').click()">🖼️ تحميل صورة</button>
+</div>
+<input type="file" id="cam" accept="image/*" capture="environment" hidden>
+<input type="file" id="pic" accept="image/*" hidden>
+<button class="main" id="make">حوّلها إلى عادات</button>
+<div class="note" id="imsg" role="status"></div>
+</div>
+<div class="box form">
+<b>أو أضف عادة واحدة</b>
+<input id="name" placeholder="اسم المهمة (مثال: مذاكرة)">
+<input type="time" id="time">
+<select id="mode"><option value="strict">عادة (إثبات بصورة أو فيديو)</option><option value="quiet">وقت مشغول (بلا إزعاج)</option></select>
+<label>ينتهي الوقت المشغول<br><input type="time" id="end"></label>
+<button class="main" id="add">+ إضافة إلى نظامي اليومي</button>
+<div class="note" id="msg" role="status"></div>
+</div>
+<div id="list"></div>
+<div id="alarm">
+<h1 style="margin:0">🚨 حان وقت الالتزام!</h1>
+<h2 id="title"></h2>
+<video id="video" autoplay playsinline muted></video>
+<input type="file" id="file" accept="image/*" capture="environment" hidden>
+<button id="prove">📸 التقط صورة الإثبات</button>
+<input type="file" id="clip" accept="video/*" capture="environment" hidden>
+<button id="rec" style="margin-top:10px">🎥 صوّر فيديو</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const today=()=>new Date().toDateString();
+const hm=()=>new Date().toTimeString().slice(0,5);
+let tasks=[],day=today(),streak=0,active=null,beeper=null,audio=null,stream=null;
+try{const s=JSON.parse(localStorage.getItem('strictTasks'));if(Array.isArray(s))tasks=s;day=localStorage.getItem('strictDay')||day;streak=+localStorage.getItem('strictStreak')||0}catch(e){}
+const habits=()=>tasks.filter(t=>t.mode!=='quiet');
+const busy=n=>tasks.some(q=>q.mode==='quiet'&&(q.time<=q.end?n>=q.time&&n<q.end:n>=q.time||n<q.end));
+function save(){
+  try{localStorage.setItem('strictTasks',JSON.stringify(tasks));localStorage.setItem('strictDay',day);localStorage.setItem('strictStreak',streak)}
+  catch(e){$('msg').textContent='تعذّر الحفظ على هذا الجهاز'}
+  render();
+}
+function clearDay(){
+  const y=new Date();y.setDate(y.getDate()-1);
+  streak=day===y.toDateString()&&habits().length&&habits().every(t=>t.done)?streak+1:0;
+  tasks.forEach(t=>{t.done=false;t.video=false;t.proofImg=null;t.triggeredToday=false});day=today();save();
+}
+function el(tag,text,cls){const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e}
+function render(){
+  $('list').replaceChildren(...tasks.map(t=>{
+    const card=el('div','','task'+(t.done?' done':'')),info=el('div'),acts=el('div','','acts');
+    info.append(el('h4',(t.mode==='quiet'?'🔕 ':t.done?'✅ ':'⏳ ')+t.name),el('small','⏰ '+t.time+' • '+(t.mode==='quiet'?'بلا إزعاج حتى '+t.end:t.video?'🎥 تم بالفيديو':'📸 بإثبات')));
+    if(t.proofImg){const i=el('img');i.src=t.proofImg;info.append(i)}
+    if(!t.done&&t.mode!=='quiet'){const b=el('button','تنفيذ / تجربة');b.onclick=()=>ring(t);acts.append(b)}
+    const d=el('button','حذف');d.onclick=()=>{if(d.dataset.sure){tasks=tasks.filter(x=>x.id!==t.id);save()}else{d.dataset.sure=1;d.textContent='اضغط للتأكيد'}};
+    acts.append(d);card.append(info,acts);return card;
+  }));
+  if(!tasks.length)$('list').append(el('p','أضف أول مهمة لتبدأ يومك.','note'));
+  $('streak').textContent=streak;
+  $('score').textContent=(habits().length?Math.round(habits().filter(t=>t.done).length/habits().length*100):0)+'%';
+}
+function unlockAudio(){try{audio=audio||new(window.AudioContext||window.webkitAudioContext)();audio.resume()}catch(e){}}
+document.addEventListener('click',unlockAudio);
+function beep(){
+  if(navigator.vibrate)navigator.vibrate(500);
+  if(!audio)return;
+  const o=audio.createOscillator();o.type='square';o.frequency.value=880;o.connect(audio.destination);o.start();o.stop(audio.currentTime+.4);
+}
+async function ring(t){
+  if(active)return;
+  active=t;$('title').textContent=t.name;$('alarm').style.display='flex';
+  beep();beeper=setInterval(beep,900);$('video').style.display='none';
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    if(active!==t)return s.getTracks().forEach(x=>x.stop());
+    stream=s;$('video').srcObject=s;$('video').style.display='block';
+  }catch(e){}
+}
+function finish(img){
+  if(!active)return;
+  active.done=true;active.proofImg=img;
+  clearInterval(beeper);if(stream)stream.getTracks().forEach(x=>x.stop());
+  stream=null;active=null;$('alarm').style.display='none';save();
+}
+function shrink(src,w,h){
+  const c=el('canvas'),k=Math.min(1,240/Math.max(w,h));c.width=w*k;c.height=h*k;
+  c.getContext('2d').drawImage(src,0,0,c.width,c.height);return c.toDataURL('image/jpeg',.6);
+}
+$('prove').onclick=()=>{const v=$('video');if(stream&&v.videoWidth)finish(shrink(v,v.videoWidth,v.videoHeight));else $('file').click()};
+$('rec').onclick=()=>$('clip').click();
+$('clip').onchange=e=>{if(!e.target.files[0])return;if(active)active.video=true;finish(null);e.target.value=''};
+$('file').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  const i=new Image();i.onload=()=>finish(shrink(i,i.width,i.height));i.src=URL.createObjectURL(f);e.target.value='';
+};
+function addTask(name,time,mode,end){
+  if(tasks.some(t=>t.name===name&&t.time===time))return false;
+  tasks.push({id:Date.now()+tasks.length,name,time,mode,end,done:false,proofImg:null,triggeredToday:time<=hm()});
+  tasks.sort((a,b)=>a.time.localeCompare(b.time));return true;
+}
+$('add').onclick=()=>{
+  const name=$('name').value.trim(),time=$('time').value,mode=$('mode').value,end=$('end').value;
+  if(!name||!time){$('msg').textContent='اكتب اسم المهمة وحدد الوقت';return}
+  if(mode==='quiet'&&!end){$('msg').textContent='حدد وقت انتهاء الوقت المشغول';return}
+  addTask(name,time,mode,end);$('name').value='';
+  $('msg').textContent=time<=hm()?'مرّ وقتها اليوم، وسترن غداً':'✅ تمت الإضافة';save();
+};
+async function readPicture(file){
+  if(!window.Tesseract)await new Promise((ok,no)=>{const s=el('script');s.src='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';s.onload=ok;s.onerror=()=>{s.remove();no()};document.head.append(s)});
+  return (await Tesseract.recognize(file,'ara+eng')).data.text.trim();
+}
+$('cam').onchange=()=>{$('pic').value='';$('imsg').textContent='الصورة جاهزة، اضغط حوّلها'};
+$('pic').onchange=()=>{$('cam').value='';$('imsg').textContent='الصورة جاهزة، اضغط حوّلها'};
+$('make').onclick=async()=>{
+  const text=$('plan').value.trim(),pic=$('cam').files[0]||$('pic').files[0];
+  const say=m=>$('imsg').textContent=m;
+  if(!text&&!pic)return say('اكتب وصفاً أو أرفق صورة أولاً');
+  if(pic){
+    $('make').disabled=true;say('جارٍ قراءة الصورة…');
+    try{
+      const found=await readPicture(pic);
+      $('plan').value=(text+'\n'+found).trim();$('cam').value=$('pic').value='';
+      say(found?'راجع النص، ثم اضغط «حوّلها» مرة ثانية':'لم أجد نصاً، جرّب صورة أوضح');
+    }catch(e){say('تعذّرت قراءة الصورة. تأكد من الإنترنت')}
+    $('make').disabled=false;return;
+  }
+  let n=0;
+  text.replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).split('\n').forEach(l=>{
+    const all=l.match(/([01]?\d|2[0-3]):[0-5]\d/g);if(!all)return;
+    const name=l.replace(/\d{1,2}:\d{2}/g,'').replace(/^[\s\-–:.]+|[\s\-–:.]+$/g,'');if(!name)return;
+    const quiet=!!all[1]&&/مدرس|دوام|عمل|زيارة|عائل|جامع|نوم/.test(name);
+    if(addTask(name,all[0].padStart(5,'0'),quiet?'quiet':'strict',quiet?all[1].padStart(5,'0'):''))n++;
+  });
+  save();say(n?'أضيفت '+n+' عادة':'اكتب كل عادة في سطر مع وقتها، مثل 07:00 رياضة');
+};
+setInterval(()=>{
+  if(active)return;
+  if(day!==today())clearDay();
+  const now=hm();if(busy(now))return;
+  const t=tasks.find(t=>t.mode!=='quiet'&&!t.done&&!t.triggeredToday&&t.time<=now);
+  if(t){t.triggeredToday=true;save();ring(t)}
+},1000);
+if(day!==today())clearDay();else render();
+$('install').hidden=true;
+</script>
+</body>
+</html>
